@@ -5,7 +5,6 @@ import {
   MicOff,
   Play,
   SlidersHorizontal,
-  Sparkles,
   Trash2,
   Volume2,
   VolumeX,
@@ -56,7 +55,6 @@ export interface TtsConfig {
 
 interface HudOverlayProps {
   mode: AppMode;
-  fps: number;
   handCount: number;
   isPalmOpen: boolean;
   isPinching: boolean;
@@ -97,7 +95,6 @@ const HAND_SIDES: Array<{ side: HandSide; title: string }> = [
 
 export function HudOverlay({
   mode,
-  fps,
   handCount,
   isPalmOpen,
   isPinching,
@@ -156,40 +153,11 @@ export function HudOverlay({
       {/* Top Status Bar */}
       <div className="hud-top-bar">
         <div className="hud-group">
-          <div className="glass-pill brand-pill">
-            <Sparkles size={14} color="#38bdf8" />
-            TAP FINGER
-          </div>
-
-          {/* Primary Mode Switch */}
-          <div className="mode-switch" role="tablist" aria-label="Interaction mode">
-            <button
-              role="tab"
-              aria-selected={mode === 'tap-speak'}
-              className={`mode-switch-btn ${mode === 'tap-speak' ? 'active' : ''}`}
-              onClick={() => onChangeMode('tap-speak')}
-            >
-              <MessageSquareText size={14} />
-              Tap-to-Speak
-            </button>
-            <button
-              role="tab"
-              aria-selected={mode === 'voice-fx'}
-              className={`mode-switch-btn ${mode === 'voice-fx' ? 'active' : ''}`}
-              onClick={() => onChangeMode('voice-fx')}
-            >
-              <Mic size={14} />
-              Voice FX
-            </button>
-          </div>
-
           <div className="glass-pill">
             <span className={`status-dot ${handDotClass}`} />
             <Hand size={13} />
             <span>{handStatusText}</span>
           </div>
-
-          <div className="glass-pill mono">{fps} FPS</div>
         </div>
 
         <div className="hud-group">
@@ -245,6 +213,30 @@ export function HudOverlay({
       {/* Collapsible Side Drawer */}
       {drawerOpen && (
         <aside className="drawer-panel">
+          <div>
+            <div className="drawer-section-title">Mode</div>
+            <div className="mode-switch" role="tablist" aria-label="Interaction mode">
+              <button
+                role="tab"
+                aria-selected={mode === 'tap-speak'}
+                className={`mode-switch-btn ${mode === 'tap-speak' ? 'active' : ''}`}
+                onClick={() => onChangeMode('tap-speak')}
+              >
+                <MessageSquareText size={14} />
+                Tap-to-Speak
+              </button>
+              <button
+                role="tab"
+                aria-selected={mode === 'voice-fx'}
+                className={`mode-switch-btn ${mode === 'voice-fx' ? 'active' : ''}`}
+                onClick={() => onChangeMode('voice-fx')}
+              >
+                <Mic size={14} />
+                Voice FX
+              </button>
+            </div>
+          </div>
+
           {mode === 'tap-speak' ? (
             <>
               {!ttsSupported && (

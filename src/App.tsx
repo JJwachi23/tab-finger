@@ -82,7 +82,6 @@ export function App() {
   const [muted, setMuted] = useState(false);
   const mutedRef = useRef(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
-  const [fps, setFps] = useState(0);
   const [handCount, setHandCount] = useState(0);
   const [isPalmOpen, setIsPalmOpen] = useState(false);
   const [isPinching, setIsPinching] = useState(false);
@@ -466,8 +465,6 @@ export function App() {
 
     let rafId = 0;
     let lastFrameTime = performance.now();
-    let fpsFrames = 0;
-    let fpsSampleStart = lastFrameTime;
 
     const resizeCanvas = () => {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -489,13 +486,6 @@ export function App() {
     const loop = (nowMs: number) => {
       const dtSeconds = Math.max(0.001, (nowMs - lastFrameTime) / 1000);
       lastFrameTime = nowMs;
-
-      fpsFrames++;
-      if (nowMs - fpsSampleStart >= 500) {
-        setFps(Math.round((fpsFrames * 1000) / (nowMs - fpsSampleStart)));
-        fpsFrames = 0;
-        fpsSampleStart = nowMs;
-      }
 
       const detected = trackerRef.current?.detect(video, nowMs);
       if (detected !== null && detected !== undefined) {
@@ -709,7 +699,6 @@ export function App() {
       {started && (
         <HudOverlay
           mode={mode}
-          fps={fps}
           handCount={handCount}
           isPalmOpen={isPalmOpen}
           isPinching={isPinching}
