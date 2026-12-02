@@ -4,27 +4,48 @@ import { parseVoiceCommand, type ParsedCommand } from './commands/commandParser'
 import { SKELETON_THEMES, type ThemeId } from './commands/themes';
 import {
   HudOverlay,
+  type AppMode,
   type CommandHistoryEntry,
+  type TtsConfig,
   type VisualConfig,
 } from './components/HudOverlay';
 import { StartScreen } from './components/StartScreen';
 import { EffectsEngine } from './render/effectsEngine';
 import { computeCoverMapping, projectPoint } from './render/projection';
 import { renderHandSkeleton } from './render/skeletonRenderer';
+import {
+  MultiFingerTapDetector,
+  type FingerSlotId,
+} from './vision/fingerTapDetector';
 import { PinchDetector } from './vision/gestureDetector';
 import { HandTracker } from './vision/handTracker';
 import type { Point2D, TrackedHand } from './vision/types';
+import {
+  getHandFingerLabels,
+  loadFingerWordMap,
+  saveFingerWordMap,
+  type FingerWordMap,
+} from './voice/fingerWordMappings';
 import { SpeechController, type SpeechStatus } from './voice/speechController';
+import { SpeechSpeaker, type VoiceOption } from './voice/speechSpeaker';
 
 const DEFAULT_CONFIG: VisualConfig = {
   themeId: 'rainbow',
   glowLevel: 'medium',
   thickness: 'normal',
   showLandmarkNumbers: false,
+  showFingerLabels: true,
   lightningEnabled: false,
   trailEnabled: false,
   dimming: 0.28,
   mirrored: true,
+};
+
+const DEFAULT_TTS_CONFIG: TtsConfig = {
+  voiceURI: '',
+  rate: 1.05,
+  pitch: 1.0,
+  interrupt: true,
 };
 
 export function App() {
@@ -33,8 +54,10 @@ export function App() {
 
   const trackerRef = useRef<HandTracker | null>(null);
   const pinchDetectorRef = useRef<PinchDetector>(new PinchDetector());
+  const tapDetectorRef = useRef<MultiFingerTapDetector>(new MultiFingerTapDetector());
   const effectsRef = useRef<EffectsEngine>(new EffectsEngine());
   const soundRef = useRef<SoundSynth>(new SoundSynth());
+  const speakerRef = useRef<SpeechSpeaker>(new SpeechSpeaker());
   const speechRef = useRef<SpeechController | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
@@ -42,15 +65,29 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [startError, setStartError] = useState<string | null>(null);
 
+  const [mode, setMode] = useState<AppMode>('tap-speak');
+  const modeRef = useRef<AppMode>('tap-speak');
+
   const [config, setConfig] = useState<VisualConfig>(DEFAULT_CONFIG);
   const configRef = useRef<VisualConfig>(DEFAULT_CONFIG);
 
+  const [wordMap, setWordMap] = useState<FingerWordMap>(() => loadFingerWordMap());
+  const wordMapRef = useRef<FingerWordMap>(wordMap);
+
+  const [ttsConfig, setTtsConfig] = useState<TtsConfig>(DEFAULT_TTS_CONFIG);
+  const ttsConfigRef = useRef<TtsConfig>(DEFAULT_TTS_CONFIG);
+  const [voices, setVoices] = useState<VoiceOption[]>([]);
+  const [sentenceWords, setSentenceWords] = useState<string[]>([]);
+
   const [muted, setMuted] = useState(false);
+  const mutedRef = useRef(false);
   const [drawerOpen, setDrawerOpen] = useState(true);
   const [fps, setFps] = useState(0);
   const [handCount, setHandCount] = useState(0);
   const [isPalmOpen, setIsPalmOpen] = useState(false);
   const [isPinching, setIsPinching] = useState(false);
+  const [activeSlots, setActiveSlots] = useState<FingerSlotId[]>([]);
+  const [lastTappedSlot, setLastTappedSlot] = useState<FingerSlotId | null>(null);
 
   const [speechStatus, setSpeechStatus] = useState<SpeechStatus>('idle');
   const [speechSupported, setSpeechSupported] = useState(true);
@@ -59,15 +96,43 @@ export function App() {
   const [history, setHistory] = useState<CommandHistoryEntry[]>([]);
 
   const toastTimerRef = useRef<number | null>(null);
+  const tapHighlightTimerRef = useRef<number | null>(null);
   const historySeqRef = useRef(1);
   const lastActionPointRef = useRef<Point2D | null>(null);
   const lastHandsRef = useRef<TrackedHand[]>([]);
   const spaceHeldRef = useRef(false);
   const pinchVoiceGateRef = useRef(false);
+  const activeSlotsKeyRef = useRef('');
+
+  useEffect(() => {
+    modeRef.current = mode;
+  }, [mode]);
 
   useEffect(() => {
     configRef.current = config;
   }, [config]);
+
+  useEffect(() => {
+    wordMapRef.current = wordMap;
+    saveFingerWordMap(wordMap);
+  }, [wordMap]);
+
+  useEffect(() => {
+    ttsConfigRef.current = ttsConfig;
+  }, [ttsConfig]);
+
+  useEffect(() => {
+    mutedRef.current = muted;
+  }, [muted]);
+
+  useEffect(() => {
+    const speaker = speakerRef.current;
+    const unsub = speaker.subscribeVoices(setVoices);
+    return () => {
+      unsub();
+      speaker.dispose();
+    };
+  }, []);
 
   const showToast = useCallback((text: string, matched: boolean) => {
     setToast({ text, matched });
@@ -89,6 +154,34 @@ export function App() {
       y: (canvas?.clientHeight ?? window.innerHeight) / 2,
     };
   }, []);
+
+  const triggerSlotSpeech = useCallback(
+    (slotId: FingerSlotId, origin: Point2D) => {
+      const word = (wordMapRef.current[slotId] ?? '').trim();
+      if (!word) return;
+
+      const finger = slotId.split('-')[1] as 'index' | 'middle' | 'ring' | 'pinky';
+      const theme = SKELETON_THEMES[configRef.current.themeId];
+      const color = theme.fingers[finger] ?? theme.pinchColor;
+
+      if (!mutedRef.current) {
+        speakerRef.current.speak(word, ttsConfigRef.current);
+      }
+
+      effectsRef.current.spawnFloatingWord(origin, word, color);
+      effectsRef.current.spawnSparkle(origin, [color, '#ffffff'], 22);
+
+      setSentenceWords((prev) => [...prev.slice(-13), word]);
+      setLastTappedSlot(slotId);
+      if (tapHighlightTimerRef.current !== null) {
+        window.clearTimeout(tapHighlightTimerRef.current);
+      }
+      tapHighlightTimerRef.current = window.setTimeout(() => {
+        setLastTappedSlot(null);
+      }, 420);
+    },
+    []
+  );
 
   const executeParsedCommand = useCallback(
     (cmd: ParsedCommand) => {
@@ -170,7 +263,8 @@ export function App() {
           setMuted((prev) => {
             const next = action.muted ?? !prev;
             soundRef.current.setMuted(next);
-            if (!next) soundRef.current.playCommandSuccess();
+            if (next) speakerRef.current.stop();
+            else soundRef.current.playCommandSuccess();
             return next;
           });
           break;
@@ -216,7 +310,7 @@ export function App() {
     [executeParsedCommand, showToast]
   );
 
-  // Initialize SpeechController once
+  // Initialize SpeechController once (used in Voice FX mode)
   useEffect(() => {
     const controller = new SpeechController({
       onStatusChange: (status) => {
@@ -233,7 +327,7 @@ export function App() {
       },
       onError: (err) => {
         if (err === 'not-allowed') {
-          showToast('Microphone permission denied — allow mic for voice commands', false);
+          showToast('Microphone permission denied — allow mic for Voice FX commands', false);
         }
       },
     });
@@ -248,6 +342,10 @@ export function App() {
   }, [handleTranscript, showToast]);
 
   const syncSpeechGate = useCallback(() => {
+    if (modeRef.current !== 'voice-fx') {
+      speechRef.current?.stopListening();
+      return;
+    }
     const shouldListen = pinchVoiceGateRef.current || spaceHeldRef.current;
     if (shouldListen) {
       speechRef.current?.startListening();
@@ -256,14 +354,39 @@ export function App() {
     }
   }, []);
 
-  // Keyboard fallback: Hold Spacebar for Push-to-Talk
+  const handleChangeMode = useCallback(
+    (nextMode: AppMode) => {
+      if (nextMode === modeRef.current) return;
+      setMode(nextMode);
+      modeRef.current = nextMode;
+
+      // Cleanly isolate mic vs TTS when switching modes
+      if (nextMode === 'tap-speak') {
+        pinchVoiceGateRef.current = false;
+        spaceHeldRef.current = false;
+        pinchDetectorRef.current.reset();
+        speechRef.current?.stopListening();
+        setIsPinching(false);
+        showToast('Switched to Tap-to-Speak mode', true);
+      } else {
+        speakerRef.current.stop();
+        tapDetectorRef.current.reset();
+        setActiveSlots([]);
+        activeSlotsKeyRef.current = '';
+        showToast('Switched to Voice FX mode', true);
+      }
+    },
+    [showToast]
+  );
+
+  // Keyboard fallback: Hold Spacebar for Push-to-Talk in Voice FX mode
   useEffect(() => {
     if (!started) return;
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.code !== 'Space' || e.repeat) return;
+      if (e.code !== 'Space' || e.repeat || modeRef.current !== 'voice-fx') return;
       const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON') return;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'BUTTON' || tag === 'SELECT') return;
       e.preventDefault();
       if (!spaceHeldRef.current) {
         spaceHeldRef.current = true;
@@ -379,54 +502,71 @@ export function App() {
         lastHandsRef.current = detected;
       }
       const hands = lastHandsRef.current;
+      const cfg = configRef.current;
+      const activeMode = modeRef.current;
 
       const pinchUpdate = pinchDetectorRef.current.update(hands, nowMs);
+      const tapUpdate =
+        activeMode === 'tap-speak'
+          ? tapDetectorRef.current.update(hands, nowMs, cfg.mirrored)
+          : null;
 
       // Update React status badges only when values change
       setHandCount((prev) => (prev === hands.length ? prev : hands.length));
       const anyPalmOpen = pinchUpdate.poses.some((p) => p.isPalmOpen);
       setIsPalmOpen((prev) => (prev === anyPalmOpen ? prev : anyPalmOpen));
-      setIsPinching((prev) =>
-        prev === pinchUpdate.isPhysicallyPinching ? prev : pinchUpdate.isPhysicallyPinching
+
+      const viewW = window.innerWidth;
+      const viewH = window.innerHeight;
+      const mapping = computeCoverMapping(
+        video.videoWidth || 1280,
+        video.videoHeight || 720,
+        viewW,
+        viewH
       );
 
-      // Pinch-to-Talk triggers
-      if (pinchUpdate.voiceGateStarted) {
-        pinchVoiceGateRef.current = true;
-        soundRef.current.playPinchStart();
-        syncSpeechGate();
-      } else if (pinchUpdate.voiceGateEnded) {
-        pinchVoiceGateRef.current = false;
-        soundRef.current.playPinchRelease();
-        syncSpeechGate();
+      if (activeMode === 'voice-fx') {
+        setIsPinching((prev) =>
+          prev === pinchUpdate.isPhysicallyPinching ? prev : pinchUpdate.isPhysicallyPinching
+        );
+
+        if (pinchUpdate.voiceGateStarted) {
+          pinchVoiceGateRef.current = true;
+          soundRef.current.playPinchStart();
+          syncSpeechGate();
+        } else if (pinchUpdate.voiceGateEnded) {
+          pinchVoiceGateRef.current = false;
+          soundRef.current.playPinchRelease();
+          syncSpeechGate();
+        }
+      } else if (tapUpdate) {
+        const nextKey = tapUpdate.activeSlots.join(',');
+        if (nextKey !== activeSlotsKeyRef.current) {
+          activeSlotsKeyRef.current = nextKey;
+          setActiveSlots(tapUpdate.activeSlots);
+        }
+
+        for (const ev of tapUpdate.triggeredEvents) {
+          const canvasOrigin = projectPoint(ev.midpoint, mapping, cfg.mirrored);
+          triggerSlotSpeech(ev.slotId, canvasOrigin);
+        }
       }
 
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        const viewW = window.innerWidth;
-        const viewH = window.innerHeight;
         ctx.clearRect(0, 0, viewW, viewH);
 
-        const cfg = configRef.current;
         const theme = SKELETON_THEMES[cfg.themeId];
-        const mapping = computeCoverMapping(
-          video.videoWidth || 1280,
-          video.videoHeight || 720,
-          viewW,
-          viewH
-        );
-
         const projectedHands: Point2D[][] = hands.map((hand) =>
           hand.landmarks.map((lm) => projectPoint(lm, mapping, cfg.mirrored))
         );
 
-        // Save primary hand anchor in canvas coordinates for voice FX origin
         const anchorNorm = pinchUpdate.primaryPinchPoint ?? pinchUpdate.primaryPalmCenter;
         if (anchorNorm) {
           lastActionPointRef.current = projectPoint(anchorNorm, mapping, cfg.mirrored);
         }
 
-        // Draw trails, lightning, shockwaves, and particles
+        // Draw trails, lightning, shockwaves, particles, and floating spoken words
         effectsRef.current.updateAndRender(ctx, projectedHands, theme, {
           lightningEnabled: cfg.lightningEnabled,
           trailEnabled: cfg.trailEnabled,
@@ -437,6 +577,12 @@ export function App() {
         projectedHands.forEach((pts, idx) => {
           const pose = pinchUpdate.poses[idx];
           if (!pose) return;
+          const handSide = tapUpdate?.handSides[idx];
+          const fingerLabels =
+            activeMode === 'tap-speak' && handSide
+              ? getHandFingerLabels(wordMapRef.current, handSide)
+              : undefined;
+
           renderHandSkeleton(ctx, pts, pose, {
             theme,
             glowLevel: cfg.glowLevel,
@@ -444,6 +590,11 @@ export function App() {
             showLandmarkNumbers: cfg.showLandmarkNumbers,
             isVoiceActive: pinchUpdate.isVoiceGateActive || spaceHeldRef.current,
             nowMs,
+            mode: activeMode,
+            handSide,
+            fingerLabels,
+            activeTapFinger: tapUpdate?.activeFingerPerHand[idx] ?? null,
+            showFingerLabels: cfg.showFingerLabels,
           });
         });
       }
@@ -457,15 +608,19 @@ export function App() {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resizeCanvas);
     };
-  }, [started, syncSpeechGate]);
+  }, [started, syncSpeechGate, triggerSlotSpeech]);
 
-  // Cleanup hardware & tracker on unmount
+  // Cleanup hardware & timers on unmount
   useEffect(() => {
     return () => {
       trackerRef.current?.dispose();
       streamRef.current?.getTracks().forEach((t) => t.stop());
+      speakerRef.current.stop();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
+      }
+      if (tapHighlightTimerRef.current !== null) {
+        window.clearTimeout(tapHighlightTimerRef.current);
       }
     };
   }, []);
@@ -474,6 +629,7 @@ export function App() {
     setMuted((prev) => {
       const next = !prev;
       soundRef.current.setMuted(next);
+      if (next) speakerRef.current.stop();
       return next;
     });
   };
@@ -496,6 +652,36 @@ export function App() {
 
   const handleUpdateConfig = (patch: Partial<VisualConfig>) => {
     setConfig((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleUpdateWord = (slotId: FingerSlotId, word: string) => {
+    setWordMap((prev) => ({ ...prev, [slotId]: word }));
+  };
+
+  const handleApplyPreset = (words: FingerWordMap) => {
+    setWordMap({ ...words });
+    showToast('Applied word preset', true);
+  };
+
+  const handleTestSlot = (slotId: FingerSlotId) => {
+    soundRef.current.unlock();
+    triggerSlotSpeech(slotId, getEffectOrigin());
+  };
+
+  const handleUpdateTts = (patch: Partial<TtsConfig>) => {
+    setTtsConfig((prev) => ({ ...prev, ...patch }));
+  };
+
+  const handleSpeakSentence = () => {
+    soundRef.current.unlock();
+    if (!mutedRef.current) {
+      speakerRef.current.speakSentence(sentenceWords, ttsConfigRef.current);
+    }
+  };
+
+  const handleClearSentence = () => {
+    speakerRef.current.stop();
+    setSentenceWords([]);
   };
 
   return (
@@ -522,23 +708,38 @@ export function App() {
 
       {started && (
         <HudOverlay
+          mode={mode}
           fps={fps}
           handCount={handCount}
           isPalmOpen={isPalmOpen}
           isPinching={isPinching}
+          activeSlots={activeSlots}
+          lastTappedSlot={lastTappedSlot}
           speechStatus={speechStatus}
           speechSupported={speechSupported}
+          ttsSupported={speakerRef.current.isSupported}
           interimTranscript={interimTranscript}
           toast={toast}
           muted={muted}
           drawerOpen={drawerOpen}
           config={config}
+          wordMap={wordMap}
+          ttsConfig={ttsConfig}
+          voices={voices}
+          sentenceWords={sentenceWords}
           history={history}
+          onChangeMode={handleChangeMode}
           onToggleMute={handleToggleMute}
           onToggleDrawer={() => setDrawerOpen((v) => !v)}
           onSelectTheme={handleSelectTheme}
           onRunPhrase={handleRunPhrase}
           onUpdateConfig={handleUpdateConfig}
+          onUpdateWord={handleUpdateWord}
+          onApplyPreset={handleApplyPreset}
+          onTestSlot={handleTestSlot}
+          onUpdateTts={handleUpdateTts}
+          onSpeakSentence={handleSpeakSentence}
+          onClearSentence={handleClearSentence}
         />
       )}
     </div>
